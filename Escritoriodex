@@ -1,0 +1,781 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Ventanas flotantes múltiples y barra de tareas tipo PC / DeX -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Servicio en primer plano para escritorio y proyección a monitor / TV -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <!-- Notificación persistente obligatoria en Android 13+ (API 33+) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Conectividad de red local y estado Wi-Fi para streaming a PC / TV -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Soporte para TV-PC, monitores externos, tablets y dispositivos sin Wi-Fi -->
+    <uses-feature
+        android:name="android.hardware.wifi"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.touchscreen"
+        android:required="false" />
+
+    <application
+        android:allowBackup="true"
+        android:enableOnBackInvokedCallback="true"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Material3.DayNight.NoActionBar"
+        tools:targetApi="35">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".EscritorioService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+    </application>
+</manifest>
+package com.tuapp.escritorio
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.IBinder
+import android.provider.Settings
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import kotlin.math.max
+
+class EscritorioService : Service() {
+
+    private data class VentanaInfo(
+        val id: Int,
+        val titulo: String,
+        val raiz: FrameLayout,
+        val params: WindowManager.LayoutParams,
+        var minimizada: Boolean = false,
+        var maximizada: Boolean = false,
+        var prevX: Int = 100,
+        var prevY: Int = 120,
+        var prevW: Int = 640,
+        var prevH: Int = 420
+    )
+
+    private lateinit var wm: WindowManager
+    private val ventanas = mutableListOf<VentanaInfo>()
+    private var contadorVentanas = 0
+
+    private var barraTareas: LinearLayout? = null
+    private var contenedorTabs: LinearLayout? = null
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            detenerServicioCompleto()
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        crearCanal()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                detenerServicioCompleto()
+                return START_NOT_STICKY
+            }
+
+            ACTION_OPEN_WINDOW -> {
+                if (Settings.canDrawOverlays(this)) {
+                    abrirNuevaVentanaEnCascada(intent.getStringExtra(EXTRA_WINDOW_TITLE))
+                }
+                return START_STICKY
+            }
+
+            else -> {
+                val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                    ?: Activity.RESULT_CANCELED
+                val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    (resultCode != Activity.RESULT_OK || resultData == null)
+                ) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else {
+                    0
+                }
+
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    construirNotificacion(),
+                    serviceType
+                )
+
+                if (mediaProjection == null && resultCode == Activity.RESULT_OK && resultData != null) {
+                    iniciarProyeccion(resultCode, resultData)
+                }
+
+                if (Settings.canDrawOverlays(this)) {
+                    if (barraTareas == null) {
+                        crearBarraTareas()
+                    }
+                    if (ventanas.isEmpty()) {
+                        abrirNuevaVentanaEnCascada("Ventana 1")
+                    }
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun abrirNuevaVentanaEnCascada(tituloPersonalizado: String? = null) {
+        contadorVentanas += 1
+        val offset = ((contadorVentanas - 1) % 6) * 56
+        val titulo = tituloPersonalizado ?: "Ventana $contadorVentanas"
+        abrirVentana(titulo, 80 + offset, 90 + offset, 640, 420)
+    }
+
+    private fun crearBarraTareas() {
+        val tipo = overlayType()
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            112,
+            tipo,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.START
+        }
+
+        val barra = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0xF0141414.toInt())
+            setPadding(16, 8, 16, 8)
+        }
+
+        val btnNueva = TextView(this).apply {
+            text = "  + Ventana  "
+            setTextColor(0xFFFFFFFF.toInt())
+            setBackgroundColor(0xFF2563EB.toInt())
+            setPadding(20, 14, 20, 14)
+            setOnClickListener { abrirNuevaVentanaEnCascada() }
+        }
+
+        val tabs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(16, 0, 16, 0)
+        }
+
+        val btnSalir = TextView(this).apply {
+            text = "  Salir  "
+            setTextColor(0xFFE5E5E5.toInt())
+            setBackgroundColor(0xFF2D2D2D.toInt())
+            setPadding(18, 14, 18, 14)
+            setOnClickListener { detenerServicioCompleto() }
+        }
+
+        barra.addView(btnNueva)
+        barra.addView(tabs)
+        barra.addView(btnSalir)
+
+        wm.addView(barra, params)
+        barraTareas = barra
+        contenedorTabs = tabs
+    }
+
+    private fun actualizarBarraTareas() {
+        val tabs = contenedorTabs ?: return
+        tabs.removeAllViews()
+        ventanas.forEach { info ->
+            val tab = TextView(this).apply {
+                text = if (info.minimizada) "[ ${info.titulo} ]" else info.titulo
+                setTextColor(if (info.minimizada) 0xFF9CA3AF.toInt() else 0xFFFFFFFF.toInt())
+                setBackgroundColor(if (info.minimizada) 0xFF1F2937.toInt() else 0xFF334155.toInt())
+                setPadding(20, 12, 20, 12)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = 10 }
+                setOnClickListener {
+                    if (info.minimizada) {
+                        info.minimizada = false
+                        info.raiz.visibility = View.VISIBLE
+                        traerAlFrente(info)
+                    } else {
+                        info.minimizada = true
+                        info.raiz.visibility = View.GONE
+                    }
+                    actualizarBarraTareas()
+                }
+            }
+            tabs.addView(tab)
+        }
+    }
+
+    fun abrirVentana(titulo: String, x: Int, y: Int, ancho: Int, alto: Int) {
+        if (!Settings.canDrawOverlays(this)) return
+
+        val params = WindowManager.LayoutParams(
+            ancho, alto, overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            this.x = x
+            this.y = y
+        }
+
+        val raiz = FrameLayout(this).apply {
+            setBackgroundColor(0xFF1E1E1E.toInt())
+        }
+
+        val info = VentanaInfo(
+            id = contadorVentanas,
+            titulo = titulo,
+            raiz = raiz,
+            params = params,
+            prevX = x,
+            prevY = y,
+            prevW = ancho,
+            prevH = alto
+        )
+
+        val barra = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0xFF2D2D2D.toInt())
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, 90
+            )
+        }
+
+        val lblTitulo = TextView(this).apply {
+            text = "  $titulo"
+            setTextColor(0xFFFFFFFF.toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val btnMin = crearBotonBarra("—") {
+            info.minimizada = true
+            raiz.visibility = View.GONE
+            actualizarBarraTareas()
+        }
+
+        val btnMax = crearBotonBarra("□") {
+            alternarMaximizar(info)
+        }
+
+        val btnCerrar = crearBotonBarra("✕") {
+            cerrarVentana(info)
+        }
+
+        barra.addView(lblTitulo)
+        barra.addView(btnMin)
+        barra.addView(btnMax)
+        barra.addView(btnCerrar)
+
+        val contenido = TextView(this).apply {
+            text = "Ventana múltiple activa ($titulo)\nArrastra la barra o redimensiona desde la esquina verde."
+            setTextColor(0xFFB0B0B0.toInt())
+            setPadding(24, 24, 24, 24)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ).apply { topMargin = 90 }
+            setOnClickListener { traerAlFrente(info) }
+        }
+
+        raiz.addView(barra)
+        raiz.addView(contenido)
+
+        var inicioX = 0
+        var inicioY = 0
+        var toqueX = 0f
+        var toqueY = 0f
+
+        lblTitulo.setOnTouchListener { _, event ->
+            if (info.maximizada) return@setOnTouchListener false
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    traerAlFrente(info)
+                    inicioX = params.x
+                    inicioY = params.y
+                    toqueX = event.rawX
+                    toqueY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = inicioX + (event.rawX - toqueX).toInt()
+                    params.y = inicioY + (event.rawY - toqueY).toInt()
+                    wm.updateViewLayout(raiz, params)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        val tirador = View(this).apply {
+            setBackgroundColor(0xFF4CAF50.toInt())
+            layoutParams = FrameLayout.LayoutParams(60, 60).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+            }
+        }
+
+        var anchoIni = 0
+        var altoIni = 0
+
+        tirador.setOnTouchListener { _, event ->
+            if (info.maximizada) return@setOnTouchListener false
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    traerAlFrente(info)
+                    anchoIni = params.width
+                    altoIni = params.height
+                    toqueX = event.rawX
+                    toqueY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.width = max(300, anchoIni + (event.rawX - toqueX).toInt())
+                    params.height = max(200, altoIni + (event.rawY - toqueY).toInt())
+                    wm.updateViewLayout(raiz, params)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        raiz.addView(tirador)
+
+        wm.addView(raiz, params)
+        ventanas.add(info)
+        actualizarBarraTareas()
+    }
+
+    private fun crearBotonBarra(simbolo: String, accion: () -> Unit): TextView =
+        TextView(this).apply {
+            text = simbolo
+            setTextColor(0xFFE5E5E5.toInt())
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(84, LinearLayout.LayoutParams.MATCH_PARENT)
+            setOnClickListener { accion() }
+        }
+
+    private fun alternarMaximizar(info: VentanaInfo) {
+        val metrics = resources.displayMetrics
+        if (!info.maximizada) {
+            info.prevX = info.params.x
+            info.prevY = info.params.y
+            info.prevW = info.params.width
+            info.prevH = info.params.height
+            info.params.x = 0
+            info.params.y = 0
+            info.params.width = metrics.widthPixels
+            info.params.height = max(300, metrics.heightPixels - 120)
+            info.maximizada = true
+        } else {
+            info.params.x = info.prevX
+            info.params.y = info.prevY
+            info.params.width = info.prevW
+            info.params.height = info.prevH
+            info.maximizada = false
+        }
+        traerAlFrente(info)
+    }
+
+    private fun traerAlFrente(info: VentanaInfo) {
+        if (!ventanas.contains(info)) return
+        runCatching {
+            wm.removeViewImmediate(info.raiz)
+            wm.addView(info.raiz, info.params)
+        }
+        barraTareas?.let { barra ->
+            val barraParams = barra.layoutParams as? WindowManager.LayoutParams ?: return
+            runCatching {
+                wm.removeViewImmediate(barra)
+                wm.addView(barra, barraParams)
+            }
+        }
+    }
+
+    private fun cerrarVentana(info: VentanaInfo) {
+        runCatching { wm.removeView(info.raiz) }
+        ventanas.remove(info)
+        actualizarBarraTareas()
+    }
+
+    private fun overlayType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else
+            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+
+    private fun crearCanal() {
+        val manager = getSystemService(NotificationManager::class.java)
+        val canal = NotificationChannel(
+            CANAL,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notification_channel_desc)
+        }
+        manager.createNotificationChannel(canal)
+    }
+
+    private fun construirNotificacion(): Notification {
+        val abrirIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val nuevaVentanaIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, EscritorioService::class.java).apply { action = ACTION_OPEN_WINDOW },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val detenerIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, EscritorioService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CANAL)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText("Modo escritorio multi-ventana activo")
+            .setOngoing(true)
+            .setContentIntent(abrirIntent)
+            .addAction(android.R.drawable.ic_input_add, "+ Ventana", nuevaVentanaIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", detenerIntent)
+            .build()
+    }
+
+    private fun iniciarProyeccion(resultCode: Int, resultData: Intent) {
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = manager.getMediaProjection(resultCode, resultData)
+        projection.registerCallback(projectionCallback, null)
+        mediaProjection = projection
+
+        val metrics = resources.displayMetrics
+        imageReader = ImageReader.newInstance(
+            metrics.widthPixels,
+            metrics.heightPixels,
+            PixelFormat.RGBA_8888,
+            2
+        )
+
+        virtualDisplay = projection.createVirtualDisplay(
+            "EscritorioVirtualDisplay",
+            metrics.widthPixels,
+            metrics.heightPixels,
+            metrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface,
+            null,
+            null
+        )
+    }
+
+    private fun limpiarRecursos() {
+        virtualDisplay?.release()
+        virtualDisplay = null
+        imageReader?.close()
+        imageReader = null
+        mediaProjection?.unregisterCallback(projectionCallback)
+        mediaProjection?.stop()
+        mediaProjection = null
+        ventanas.forEach { runCatching { wm.removeView(it.raiz) } }
+        ventanas.clear()
+        barraTareas?.let { runCatching { wm.removeView(it) } }
+        barraTareas = null
+        contenedorTabs = null
+    }
+
+    private fun detenerServicioCompleto() {
+        limpiarRecursos()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        limpiarRecursos()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val ACTION_START = "com.tuapp.escritorio.action.START"
+        const val ACTION_STOP = "com.tuapp.escritorio.action.STOP"
+        const val ACTION_OPEN_WINDOW = "com.tuapp.escritorio.action.OPEN_WINDOW"
+        const val EXTRA_RESULT_CODE = "extra_result_code"
+        const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_WINDOW_TITLE = "extra_window_title"
+
+        private const val CANAL = "escritorio"
+        private const val NOTIFICATION_ID = 1
+    }
+}
+package com.tuapp.escritorio
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+
+class MainActivity : ComponentActivity() {
+
+    private var pantallasDetectadas by mutableStateOf("Pantalla principal")
+
+    private val pedirNotificaciones = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            arrancarEscritorio()
+        }
+    }
+
+    private val pedirProyeccion = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && result.data != null) {
+            val intent = Intent(this, EscritorioService::class.java).apply {
+                action = EscritorioService.ACTION_START
+                putExtra(EscritorioService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(EscritorioService.EXTRA_RESULT_DATA, result.data)
+            }
+            ContextCompat.startForegroundService(this, intent)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        actualizarPantallasExternas()
+
+        setContent {
+            MaterialTheme {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(24.dp)
+                ) {
+                    Text("Escritorio flotante", style = MaterialTheme.typography.headlineSmall)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Salidas detectadas: $pantallasDetectadas",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(24.dp))
+
+                    Button(onClick = { pedirPermisoOverlay() }) {
+                        Text("1. Dar permiso de ventanas")
+                    }
+                    Spacer(Modifier.height(12.dp))
+
+                    Button(onClick = { arrancarEscritorio() }) {
+                        Text("2. Abrir escritorio")
+                    }
+                    Spacer(Modifier.height(12.dp))
+
+                    OutlinedButton(onClick = { abrirOtraVentana() }) {
+                        Text("+ Nueva ventana en cascada")
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        actualizarPantallasExternas()
+    }
+
+    private fun actualizarPantallasExternas() {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val displays = dm.displays
+        pantallasDetectadas = displays.joinToString(" · ") { it.name }
+    }
+
+    private fun pedirPermisoOverlay() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        }
+    }
+
+    private fun arrancarEscritorio() {
+        if (!Settings.canDrawOverlays(this)) {
+            pedirPermisoOverlay()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            pedirNotificaciones.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            pedirProyeccion.launch(manager.createScreenCaptureIntent())
+            return
+        }
+        ContextCompat.startForegroundService(
+            this,
+            Intent(this, EscritorioService::class.java).apply {
+                action = EscritorioService.ACTION_START
+            }
+        )
+    }
+
+    private fun abrirOtraVentana() {
+        if (!Settings.canDrawOverlays(this)) {
+            pedirPermisoOverlay()
+            return
+        }
+        startService(
+            Intent(this, EscritorioService::class.java).apply {
+                action = EscritorioService.ACTION_OPEN_WINDOW
+            }
+        )
+    }
+}
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "com.tuapp.escritorio"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.tuapp.escritorio"
+        minSdk = 29
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0.0"
+    }
+
+    buildFeatures {
+        compose = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation(platform("androidx.compose:compose-bom:2024.11.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.material3:material3")
+    implementation("com.google.android.material:material:1.12.0")
+}
+<resources>
+    <string name="app_name">Escritorio</string>
+    <string name="notification_channel_name">Escritorio</string>
+    <string name="notification_channel_desc">Mantiene activo el modo escritorio multi-ventana.</string>
+</resources>
